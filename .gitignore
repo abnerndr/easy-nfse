@@ -1,0 +1,9 @@
+node_modules/
+dist/
+.next/
+.env
+.env.local
+api/src/generated/
+api/certs/
+*.pfx
+*.p12

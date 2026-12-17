@@ -1,0 +1,306 @@
+// =============================================================================
+// NFS-e Gateway — schema.prisma (Prisma ORM 7.x + PostgreSQL)
+// -----------------------------------------------------------------------------
+// - Prisma 7: a URL de conexão fica em `api/prisma.config.ts` (não aqui) e o
+//   client exige driver adapter (`@prisma/adapter-pg`).
+// - Multi-emitente: `Emitente` é a raiz de tenant; todo dado pertence a um.
+// - Documentos (CPF/CNPJ), CEP e telefone são gravados só com dígitos.
+// - Valores monetários: Decimal(15,2). Nunca usar Float para dinheiro.
+// =============================================================================
+
+generator client {
+  provider     = "prisma-client"
+  output       = "../src/generated/prisma"
+  moduleFormat = "esm" // NestJS 12 é ESM
+}
+
+datasource db {
+  provider = "postgresql"
+}
+
+// -----------------------------------------------------------------------------
+// Enums
+// -----------------------------------------------------------------------------
+
+enum Ambiente {
+  HOMOLOGACAO // Produção Restrita (tpAmb = 2)
+  PRODUCAO // tpAmb = 1
+}
+
+enum TipoPessoa {
+  FISICA // CPF (11 dígitos)
+  JURIDICA // CNPJ (14 dígitos)
+}
+
+enum StatusNota {
+  PENDENTE // DPS montada/enviada, aguardando retorno ou reprocessamento
+  AUTORIZADA // NFS-e gerada (chave de acesso recebida)
+  CANCELADA // Evento de cancelamento registrado
+  REJEITADA // Sefin recusou a DPS
+}
+
+enum TipoEvento {
+  CANCELAMENTO // e101101
+  CANCELAMENTO_POR_SUBSTITUICAO
+}
+
+enum StatusEvento {
+  PENDENTE
+  REGISTRADO
+  REJEITADO
+}
+
+// -----------------------------------------------------------------------------
+// Emitente (Prestador) — raiz de tenant
+// -----------------------------------------------------------------------------
+
+model Emitente {
+  id                 String  @id @default(cuid())
+  razaoSocial        String
+  nomeFantasia       String?
+  cnpj               String  @unique @db.VarChar(14)
+  inscricaoMunicipal String?
+  email              String?
+  telefone           String? @db.VarChar(20)
+
+  // Endereço
+  cep                 String  @db.Char(8)
+  logradouro          String
+  numero              String  @db.VarChar(60)
+  complemento         String?
+  bairro              String
+  codigoMunicipioIbge String  @db.Char(7) // cLocEmi da DPS
+  municipio           String
+  uf                  String  @db.Char(2)
+
+  // Regime tributário (valores conforme leiaute da DPS)
+  opcaoSimplesNacional     Int  @default(1) // opSimpNac: 1=Não optante, 2=MEI, 3=ME/EPP
+  regimeApuracaoSN         Int? // regApTribSN (somente se opSimpNac = 3)
+  regimeEspecialTributacao Int  @default(0) // regEspTrib: 0 = Nenhum
+
+  ambientePadrao Ambiente @default(HOMOLOGACAO)
+  serieDpsPadrao String   @default("1") @db.VarChar(5)
+
+  ativo     Boolean  @default(true)
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  certificados Certificado[]
+  clientes     Cliente[]
+  notas        NotaFiscal[]
+  sequencias   SequenciaDps[]
+
+  @@map("emitentes")
+}
+
+// -----------------------------------------------------------------------------
+// Certificado Digital A1 — .pfx e senha cifrados com AES-256-GCM
+// (cada campo cifrado tem IV de 12 bytes e authTag de 16 bytes próprios)
+// -----------------------------------------------------------------------------
+
+model Certificado {
+  id         String @id @default(cuid())
+  emitenteId String
+
+  pfxCifrado   Bytes
+  pfxIv        Bytes
+  pfxAuthTag   Bytes
+  senhaCifrada Bytes
+  senhaIv      Bytes
+  senhaAuthTag Bytes
+  versaoChave  Int   @default(1) // permite rotacionar a master key (env)
+
+  // Metadados extraídos do certificado no upload (para UI e alertas)
+  titular          String
+  documentoTitular String   @db.VarChar(14)
+  numeroSerie      String
+  thumbprintSha1   String   @db.Char(40)
+  validoDe         DateTime
+  validoAte        DateTime
+
+  // Regra: no máximo 1 ativo por emitente. Garantir via índice parcial em
+  // migration SQL: CREATE UNIQUE INDEX ... ON certificados("emitenteId") WHERE ativo;
+  ativo     Boolean  @default(true)
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  emitente Emitente @relation(fields: [emitenteId], references: [id], onDelete: Cascade)
+
+  // Matriz e filial podem usar o mesmo e-CNPJ: unicidade por emitente
+  @@unique([emitenteId, thumbprintSha1])
+  @@index([emitenteId, ativo])
+  @@index([validoAte])
+  @@map("certificados")
+}
+
+// -----------------------------------------------------------------------------
+// Cliente (Tomador cadastrado)
+// -----------------------------------------------------------------------------
+
+model Cliente {
+  id                 String     @id @default(cuid())
+  emitenteId         String
+  tipoPessoa         TipoPessoa
+  documento          String     @db.VarChar(14) // CPF ou CNPJ, só dígitos
+  nome               String // Razão Social ou Nome
+  nomeFantasia       String?
+  inscricaoMunicipal String?
+  email              String?
+  telefone           String?    @db.VarChar(20)
+
+  // Endereço
+  cep                 String  @db.Char(8)
+  logradouro          String
+  numero              String  @db.VarChar(60)
+  complemento         String?
+  bairro              String
+  codigoMunicipioIbge String  @db.Char(7)
+  municipio           String
+  uf                  String  @db.Char(2)
+
+  // Soft delete: cliente com notas não pode sumir (histórico fiscal)
+  deletedAt DateTime?
+  createdAt DateTime  @default(now())
+  updatedAt DateTime  @updatedAt
+
+  emitente Emitente     @relation(fields: [emitenteId], references: [id], onDelete: Restrict)
+  notas    NotaFiscal[]
+
+  @@unique([emitenteId, documento])
+  @@index([emitenteId, nome])
+  @@map("clientes")
+}
+
+// -----------------------------------------------------------------------------
+// Sequência de numeração da DPS (por emitente + ambiente + série)
+// Incremento atômico: UPDATE ... SET "ultimoNumero" = "ultimoNumero" + 1 RETURNING
+// -----------------------------------------------------------------------------
+
+model SequenciaDps {
+  id           String   @id @default(cuid())
+  emitenteId   String
+  ambiente     Ambiente
+  serie        String   @db.VarChar(5)
+  ultimoNumero BigInt   @default(0) // nDPS tem até 15 dígitos
+  updatedAt    DateTime @updatedAt
+
+  emitente Emitente @relation(fields: [emitenteId], references: [id], onDelete: Cascade)
+
+  @@unique([emitenteId, ambiente, serie])
+  @@map("sequencias_dps")
+}
+
+// -----------------------------------------------------------------------------
+// Nota Fiscal (DPS → NFS-e)
+// clienteId nulo = nota avulsa. O snapshot do tomador é gravado SEMPRE (vinculada
+// ou avulsa): a nota precisa refletir os dados do momento da emissão.
+// -----------------------------------------------------------------------------
+
+model NotaFiscal {
+  id         String     @id @default(cuid())
+  emitenteId String
+  clienteId  String? // null => avulsa
+  ambiente   Ambiente
+  status     StatusNota @default(PENDENTE)
+
+  // Idempotência do POST /notas/emitir (header Idempotency-Key)
+  idempotencyKey String? @unique
+
+  // Identificação da DPS
+  dpsSerie  String @db.VarChar(5)
+  dpsNumero BigInt
+  dpsId     String @db.VarChar(45) // "DPS" + cLocEmi(7) + tpInsc(1) + inscFed(14) + série(5) + nDPS(15)
+
+  // Retorno da Sefin
+  chaveAcesso     String?   @unique @db.Char(50)
+  numeroNfse      String?
+  dataAutorizacao DateTime?
+
+  // Datas
+  dataEmissao DateTime // dhEmi
+  competencia DateTime @db.Date // dCompet
+
+  // Serviço
+  codigoTributacaoNacional  String  @db.VarChar(6) // cTribNac
+  codigoTributacaoMunicipal String? @db.VarChar(3) // cTribMun
+  codigoNbs                 String? @db.VarChar(9)
+  descricaoServico          String  @db.VarChar(2000) // xDescServ
+  codigoMunicipioPrestacao  String  @db.Char(7) // cLocPrestacao
+
+  // Valores
+  valorServico Decimal  @db.Decimal(15, 2)
+  aliquotaIss  Decimal? @db.Decimal(5, 2)
+  valorIss     Decimal? @db.Decimal(15, 2)
+  issRetido    Boolean  @default(false)
+  valorLiquido Decimal? @db.Decimal(15, 2)
+
+  // Snapshot do tomador
+  tomadorTipoPessoa         TipoPessoa
+  tomadorDocumento          String     @db.VarChar(14)
+  tomadorNome               String
+  tomadorInscricaoMunicipal String?
+  tomadorEmail              String?
+  tomadorTelefone           String?    @db.VarChar(20)
+  tomadorEndereco           Json // { cep, logradouro, numero, complemento, bairro, codigoMunicipioIbge, municipio, uf }
+
+  // Chaves dos objetos no R2 (o caminho é decidido pelo StorageService)
+  dpsXmlKey    String? // XML assinado da DPS
+  nfseXmlKey   String? // XML autorizado da NFS-e
+  danfsePdfKey String? // PDF do DANFSe
+
+  // Rejeição / diagnóstico
+  codigoRejeicao   String?
+  mensagemRejeicao String?
+  respostaSefin    Json? // payload bruto (sem dados sensíveis)
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  emitente Emitente     @relation(fields: [emitenteId], references: [id], onDelete: Restrict)
+  cliente  Cliente?     @relation(fields: [clienteId], references: [id], onDelete: Restrict)
+  eventos  NotaEvento[]
+
+  @@unique([emitenteId, ambiente, dpsSerie, dpsNumero])
+  // O Id da DPS não contém o tpAmb: o mesmo Id existe em homologação e produção
+  @@unique([ambiente, dpsId])
+  @@index([emitenteId, status, dataEmissao(sort: Desc)])
+  @@index([emitenteId, clienteId, dataEmissao(sort: Desc)])
+  @@index([tomadorDocumento])
+  @@map("notas_fiscais")
+}
+
+// -----------------------------------------------------------------------------
+// Eventos da NFS-e (cancelamento etc.)
+// POST /nfse/{chaveAcesso}/eventos  { pedidoRegistroEventoXmlGZipB64 }
+// Id do pedido = "PRE" + chave(50) + tipoEvento(6); tentativas rejeitadas ficam no histórico.
+// -----------------------------------------------------------------------------
+
+model NotaEvento {
+  id           String       @id @default(cuid())
+  notaFiscalId String
+  tipo         TipoEvento
+  codigoEvento String       @db.VarChar(6) // ex.: "101101"
+  status       StatusEvento @default(PENDENTE)
+
+  codigoMotivo Int? // cMotivo
+  motivo       String @db.VarChar(255) // xMotivo
+
+  // Retorno
+  idEvento         String?
+  dataRegistro     DateTime?
+  codigoRejeicao   String?
+  mensagemRejeicao String?
+  respostaSefin    Json?
+
+  // R2
+  pedidoXmlKey String? // pedido de registro assinado
+  eventoXmlKey String? // evento registrado (retorno)
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  notaFiscal NotaFiscal @relation(fields: [notaFiscalId], references: [id], onDelete: Cascade)
+
+  @@index([notaFiscalId, createdAt])
+  @@map("notas_eventos")
+}
